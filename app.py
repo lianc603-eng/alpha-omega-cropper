@@ -9,6 +9,7 @@ import io
 import zipfile
 import csv
 import tempfile
+import json
 from collections import defaultdict
 
 
@@ -40,7 +41,7 @@ st.markdown("""
 
 
 # ============================================================
-# CASCADAS DE ROSTROS (con respaldo)
+# CASCADAS DE ROSTROS
 # ============================================================
 def _load_cascade(name):
     candidates = []
@@ -62,7 +63,6 @@ FACE_CASCADE_ALT = _load_cascade("haarcascade_frontalface_alt2.xml")
 # CARGA DE RAW CON FALLBACK A JPEG INCORPORADO
 # ============================================================
 def _jpeg_end_from_soi(data: bytes, start: int) -> int:
-    """Devuelve el índice final (exclusivo) del JPEG que empieza en `start` (FF D8), o -1."""
     n = len(data)
     pos = start + 2
     while pos + 1 < n:
@@ -74,9 +74,9 @@ def _jpeg_end_from_soi(data: bytes, start: int) -> int:
         if pos + 1 >= n:
             break
         marker = data[pos + 1]
-        if marker == 0xD9:  # EOI
+        if marker == 0xD9:
             return pos + 2
-        if marker == 0xDA:  # SOS: empieza entropía, buscar EOI
+        if marker == 0xDA:
             eoi = data.find(b"\xff\xd9", pos + 2)
             return eoi + 2 if eoi != -1 else -1
         if 0xD0 <= marker <= 0xD7 or marker == 0x01:
@@ -97,13 +97,11 @@ def _jpeg_end_from_soi(data: bytes, start: int) -> int:
 
 
 def extract_embedded_preview_rgb(data: bytes):
-    """Busca el JPEG embebido más grande dentro del RAW y lo devuelve en RGB."""
     best_rgb = None
     best_area = 0
     pos = 0
     n = len(data)
     seen = 0
-
     while pos < n:
         start = data.find(b"\xff\xd8\xff", pos)
         if start == -1:
@@ -117,7 +115,6 @@ def extract_embedded_preview_rgb(data: bytes):
         seen += 1
         if seen > 20:
             break
-
         try:
             from PIL import Image, ImageOps
             im = Image.open(io.BytesIO(jpeg_bytes))
@@ -137,19 +134,10 @@ def extract_embedded_preview_rgb(data: bytes):
                         best_area = w * h
             except Exception:
                 pass
-
     return best_rgb
 
 
 def load_raw_from_bytes_detailed(data: bytes):
-    """
-    Devuelve (rgb, fuente).
-    Orden:
-      1) JPEG incrustado en el RAW (rápido, no depende de LibRaw).
-      2) rawpy desde BytesIO.
-      3) rawpy desde archivo temporal .arw.
-      4) JPEG incrustado aunque sea pequeño.
-    """
     preview = extract_embedded_preview_rgb(data)
     if preview is not None:
         h, w = preview.shape[:2]
@@ -210,6 +198,20 @@ def load_raw_preview(file_path):
     return img
 
 
+def load_image_rgb_from_bytes(data: bytes):
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(data))
+        im = ImageOps.exif_transpose(im)
+        return np.array(im.convert("RGB"))
+    except Exception:
+        arr = np.frombuffer(data, dtype=np.uint8)
+        img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            return None
+        return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+
+
 # ============================================================
 # DETECCIÓN DE ROSTROS MULTI-ORIENTACIÓN
 # ============================================================
@@ -236,13 +238,6 @@ def _nms_boxes(boxes, iou_thr=0.4):
 
 
 def detect_faces(img_rgb):
-    """
-    Detecta rostros en 0°, 90°, 180°, 270° para capturar:
-      - parejas normales (0°)
-      - bebés acostados de lado (90°/270°)
-      - fotos invertidas (180°)
-    Devuelve cajas (x, y, w, h) en píxeles de la imagen original.
-    """
     if FACE_CASCADE_FRONTAL is None and FACE_CASCADE_ALT is None:
         return []
 
@@ -351,7 +346,7 @@ def build_synthetic_couple(w, h, cx_norm, cy_norm):
 
 
 # ============================================================
-# DETECCIÓN DE HORIZONTE CON CONFIANZA (CORREGIDA)
+# DETECCIÓN DE HORIZONTE CON CONFIANZA
 # ============================================================
 def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
                          is_closeup=False):
@@ -365,10 +360,10 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
     edges = cv2.Canny(gray_b, 60, 180, apertureSize=3)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
 
-    min_len = int(min(sh, sw) * 0.15)
+    min_len = int(min(sh, sw) * 0.16)
     lines = cv2.HoughLinesP(
         edges, 1, np.pi / 180, threshold=85,
-        minLineLength=min_len, maxLineGap=15
+        minLineLength=min_len, maxLineGap=14
     )
     if lines is None:
         return 0.0, 0.0
@@ -377,8 +372,7 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
     vertical_votes = 0.0
     horizontal_votes = 0.0
 
-    # CORRECCIÓN: aplanar las líneas a forma (N, 4) para compatibilidad
-    # con OpenCV 4.x/5.x y evitar TypeError al desempaquetar.
+    # reshape(-1, 4): compatible con OpenCV 4.x y 5.x
     for line in np.asarray(lines).reshape(-1, 4):
         x1, y1, x2, y2 = line
         dx, dy = x2 - x1, y2 - y1
@@ -391,10 +385,10 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
             votes.append((angle, length))
             horizontal_votes += length
         elif abs(angle - 90) <= max_angle:
-            votes.append((angle - 90, length * 0.75))
+            votes.append((angle - 90, length * 0.5))
             vertical_votes += length
         elif abs(angle + 90) <= max_angle:
-            votes.append((angle + 90, length * 0.75))
+            votes.append((angle + 90, length * 0.5))
             vertical_votes += length
 
     if len(votes) < 4:
@@ -414,16 +408,22 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
     total_support = sum(bins.values())
     confidence = total_w / total_support if total_support > 0 else 0.0
 
-    if vertical_votes > horizontal_votes * 3.0 and horizontal_votes < sw * 0.5:
-        confidence *= 0.8
+    if vertical_votes > horizontal_votes * 2.0:
+        confidence *= 0.65
+    if horizontal_votes < sw * 0.35:
+        confidence *= 0.75
 
     vote_factor = min(1.0, len(votes) / 6.0)
     confidence *= vote_factor
 
-    if abs(angle) < 0.3:
+    if abs(angle) < 0.4:
         return 0.0, confidence
 
-    effective_min = min_confidence + (0.12 if is_closeup else 0.0)
+    effective_min = min_confidence
+    if is_closeup:
+        effective_min += 0.12
+    if h > w:
+        effective_min += 0.06
     if confidence < effective_min:
         return 0.0, confidence
 
@@ -470,14 +470,26 @@ def compute_centered_crop(w, h, angle_deg, target_ratio, cx_norm=0.5, cy_norm=0.
     return (top / h, left / w, (top + crop_h) / h, (left + crop_w) / w)
 
 
-def auto_multiplier_for_face(rep_face_h, h):
+def auto_multiplier_for_face(rep_face_h, h, n_faces=1, is_vertical=False):
     rel = rep_face_h / float(h)
-    mult = 8.2 - 26.0 * rel
-    return float(np.clip(mult, 2.35, 7.2))
+    mult = float(np.interp(
+        rel,
+        [0.04, 0.06, 0.10, 0.15, 0.25],
+        [11.2, 10.0, 8.2, 6.2, 2.5]
+    ))
+
+    if n_faces >= 3:
+        mult = min(mult, 6.5)
+
+    if is_vertical and rel < 0.08:
+        mult *= 1.08
+
+    return float(np.clip(mult, 2.35, 11.5))
 
 
 def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
-                       tightness=1.0, vertical_position=0.30):
+                       tightness=1.0, vertical_position=0.30,
+                       adaptive_vertical=True):
     safe_w, safe_h = _safe_area(w, h, angle_deg)
     margin_x = (w - safe_w) / 2.0
     margin_y = (h - safe_h) / 2.0
@@ -495,16 +507,21 @@ def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
     face_cx = (fx1 + fx2) / 2.0
     face_cy = (fy1 + fy2) / 2.0
 
+    n_faces = couple.get("count", 1)
     rep_h = couple.get("rep_face_h") or float(face_h)
-    auto_mult = auto_multiplier_for_face(rep_h, h)
+    rel = rep_h / float(h)
+
+    auto_mult = auto_multiplier_for_face(
+        rep_h, h, n_faces=n_faces, is_vertical=(h > w)
+    )
     mult = auto_mult / max(tightness, 0.4)
 
     ratio_used = target_ratio
-
     crop_h = rep_h * mult
     crop_w = crop_h * ratio_used
 
-    min_crop_w = face_w * 1.8
+    min_w_factor = 1.55 if n_faces >= 3 else 1.8
+    min_crop_w = face_w * min_w_factor
     if crop_w < min_crop_w:
         crop_w = min_crop_w
         crop_h = crop_w / ratio_used
@@ -521,7 +538,16 @@ def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
         crop_h = safe_h
         crop_w = crop_h * ratio_used
 
-    crop_top = face_cy - vertical_position * crop_h
+    vpos = vertical_position
+    if adaptive_vertical:
+        if h > w and rel < 0.08:
+            vpos = min(0.45, vpos + 0.06)
+        if n_faces >= 3:
+            vpos = max(0.15, vpos - 0.03)
+        if n_faces == 1 and rel < 0.10 and h <= w:
+            vpos = min(0.45, vpos + 0.04)
+
+    crop_top = face_cy - vpos * crop_h
     crop_left = face_cx - crop_w / 2.0
 
     max_top = h - margin_y - crop_h
@@ -627,9 +653,11 @@ def resolve_ratio(option, w, h):
         return None
     if option == "Original (mantener proporción)":
         return w / float(h)
-    if option == "Auto (3:2 horiz / 2:3 vert)":
-        return (3 / 2) if w >= h else (2 / 3)
+    if option.startswith("Auto"):
+        return (4 / 3) if w >= h else (3 / 4)
     mapping = {
+        "4:3 (Clásico Horizontal)": 4 / 3,
+        "3:4 (Retrato Vertical)": 3 / 4,
         "3:2 (Horizontal Clásico)": 3 / 2,
         "2:3 (Retrato Clásico)": 2 / 3,
         "4:5 (Instagram Vertical)": 4 / 5,
@@ -637,6 +665,126 @@ def resolve_ratio(option, w, h):
         "1:1 (Cuadrado)": 1.0,
     }
     return mapping.get(option)
+
+
+# ============================================================
+# CALIBRACIÓN DE ENTREGAS (JPEG/ZIP)
+# ============================================================
+def _bucket_name(rel):
+    if rel < 0.08:
+        return "pequeño <8%"
+    if rel < 0.18:
+        return "medio 8-18%"
+    if rel < 0.28:
+        return "grande 18-28%"
+    return "muy grande >28%"
+
+
+def analyze_entrega_image(name, data):
+    img = load_image_rgb_from_bytes(data)
+    if img is None:
+        return {"file": name, "error": "no se pudo decodificar"}
+
+    h, w = img.shape[:2]
+    faces = detect_faces(img)
+
+    base = {
+        "file": name,
+        "w": w,
+        "h": h,
+        "orientation": "V" if h > w else "H",
+        "ratio": round(w / float(h), 4),
+        "n_faces": 0,
+        "face_h_rel": None,
+        "implied_mult": None,
+        "face_cy_norm": None,
+        "face_cx_norm": None,
+        "headroom_norm": None,
+        "closeup": "No",
+        "current_app_mult": None,
+        "mult_delta": None,
+    }
+
+    if not faces:
+        return base
+
+    arr = np.array(faces)
+    arr = arr[arr[:, 3] >= h * 0.02]
+    if len(arr) == 0:
+        return base
+
+    fx1 = int(arr[:, 0].min())
+    fy1 = int(arr[:, 1].min())
+    fx2 = int((arr[:, 0] + arr[:, 2]).max())
+    fy2 = int((arr[:, 1] + arr[:, 3]).max())
+    rep_h = float(np.median(arr[:, 3]))
+    rel = rep_h / float(h)
+    n_faces = int(len(arr))
+
+    app_mult = auto_multiplier_for_face(
+        rep_h, h, n_faces=n_faces, is_vertical=(h > w)
+    )
+    implied = h / rep_h
+
+    base.update({
+        "n_faces": n_faces,
+        "face_h_rel": round(rel, 4),
+        "implied_mult": round(implied, 2),
+        "face_cy_norm": round(((fy1 + fy2) / 2.0) / h, 3),
+        "face_cx_norm": round(((fx1 + fx2) / 2.0) / w, 3),
+        "headroom_norm": round(fy1 / h, 3),
+        "closeup": "Sí" if rel > 0.22 else "No",
+        "current_app_mult": round(float(app_mult), 2),
+        "mult_delta": round(implied - float(app_mult), 2),
+    })
+    return base
+
+
+def summarize_calibration(rows):
+    valid_rows = [r for r in rows if "ratio" in r]
+    with_faces = [r for r in valid_rows if r.get("n_faces", 0) > 0]
+
+    summary = {
+        "total": len(valid_rows),
+        "failed": len(rows) - len(valid_rows),
+        "with_faces": len(with_faces),
+        "buckets": {},
+        "by_n_faces": {},
+        "ratios": {},
+    }
+
+    ratios = defaultdict(int)
+    for r in valid_rows:
+        ratios[str(round(r["ratio"], 2))] += 1
+    summary["ratios"] = dict(sorted(ratios.items(), key=lambda x: -x[1])[:10])
+
+    buckets = defaultdict(list)
+    for r in with_faces:
+        buckets[(_bucket_name(r["face_h_rel"]), r["orientation"])].append(r)
+
+    for (b, orient), items in sorted(buckets.items()):
+        summary["buckets"][f"{b}_{orient}"] = {
+            "n": len(items),
+            "rel_face_h_median": round(float(np.median([i["face_h_rel"] for i in items])), 4),
+            "mult_real_median": round(float(np.median([i["implied_mult"] for i in items])), 2),
+            "app_mult_median": round(float(np.median([i["current_app_mult"] for i in items])), 2),
+            "delta_median": round(float(np.median([i["mult_delta"] for i in items])), 2),
+            "face_cy_norm_median": round(float(np.median([i["face_cy_norm"] for i in items])), 3),
+            "face_cx_norm_median": round(float(np.median([i["face_cx_norm"] for i in items])), 3),
+            "headroom_norm_median": round(float(np.median([i["headroom_norm"] for i in items])), 3),
+        }
+
+    by_n = defaultdict(list)
+    for r in with_faces:
+        by_n[min(r["n_faces"], 4)].append(r)
+    for n, items in sorted(by_n.items()):
+        summary["by_n_faces"][str(n)] = {
+            "n_images": len(items),
+            "mult_real_median": round(float(np.median([i["implied_mult"] for i in items])), 2),
+            "face_cy_norm_median": round(float(np.median([i["face_cy_norm"] for i in items])), 3),
+        }
+
+    return summary
 
 
 # ============================================================
@@ -672,7 +820,7 @@ def analyze_reference_cached(data_bytes, max_angle, min_confidence,
 # INTERFAZ — SIDEBAR
 # ============================================================
 st.title("Alpha & Omega — Enderezado y Recorte 100% RAW para Darktable")
-st.caption("Genera archivos sidecar (.ARW.xmp) sin alterar tus originales. Calibrado con 16 referencias.")
+st.caption("Genera archivos sidecar (.ARW.xmp) sin alterar tus originales. Calibrado con 25 referencias.")
 
 with st.sidebar:
     st.header("Configuración")
@@ -684,7 +832,7 @@ with st.sidebar:
     min_confidence = st.slider(
         "Confianza mínima para rotar",
         0.20, 0.80, 0.42, 0.02,
-        help="Si el horizonte no es claro (sábanas, ramas, close-ups), la foto NO se rota."
+        help="Si el horizonte no es claro (interiores, fondos florales, close-ups), la foto NO se rota."
     )
 
     st.divider()
@@ -692,8 +840,10 @@ with st.sidebar:
     aspect_option = st.selectbox(
         "Proporción de recorte",
         [
-            "Auto (3:2 horiz / 2:3 vert)",
+            "Auto (4:3 horiz / 3:4 vert)",
             "Original (mantener proporción)",
+            "4:3 (Clásico Horizontal)",
+            "3:4 (Retrato Vertical)",
             "3:2 (Horizontal Clásico)",
             "2:3 (Retrato Clásico)",
             "4:5 (Instagram Vertical)",
@@ -714,14 +864,17 @@ with st.sidebar:
              "1.5 = más apretado"
     )
     vertical_position = st.slider(
-        "Posición vertical de los rostros",
+        "Posición vertical base de los rostros",
         0.15, 0.45, 0.30, 0.01,
-        help="0.30 = rostros en tercio superior con headroom para sombreros/tocados."
+        help="0.30 = tercio superior. El modo adaptativo ajusta automáticamente en vertical/grupo/propuesta."
+    )
+    adaptive_vertical = st.checkbox(
+        "Headroom adaptativo (vertical / grupo / un solo rostro)",
+        value=True
     )
     st.caption(
-        "📐 Reglas calibradas: rostros en tercio superior (~30%), "
-        "multiplicador adaptativo según escala del rostro, "
-        "detección multi-orientación para bebés acostados de lado."
+        "📐 Reglas calibradas: 4:3/3:4 por defecto, multiplicador 2.4×–11.5× según escala del rostro, "
+        "detección multi-orientación y protección contra falsos horizontes en interiores."
     )
 
     st.divider()
@@ -732,8 +885,8 @@ with st.sidebar:
 # SELECTOR DE ORIGEN
 # ============================================================
 source_mode = st.radio(
-    "¿De dónde tomamos las fotos?",
-    ["📁 Carpeta local", "⬆️ Subir archivos"],
+    "¿Qué queremos hacer?",
+    ["📁 Carpeta local", "⬆️ Subir archivos", "🧪 Calibrar entregas (JPEG/ZIP)"],
     horizontal=True
 )
 
@@ -802,21 +955,24 @@ if source_mode == "📁 Carpeta local":
                 target_ratio = resolve_ratio(aspect_option, w, h)
                 top, left, bottom, right = compute_smart_crop(
                     w, h, angle, target_ratio, couple,
-                    tightness=tightness, vertical_position=vertical_position
+                    tightness=tightness,
+                    vertical_position=vertical_position,
+                    adaptive_vertical=adaptive_vertical
                 )
 
                 write_darktable_xmp(file_path, angle, top, left, bottom, right)
                 processed += 1
 
-                auto_mult = (auto_multiplier_for_face(rep_h, h)
-                             if (rep_h and target_ratio is not None) else None)
+                auto_mult = (auto_multiplier_for_face(
+                    rep_h, h, n_faces=couple.get("count", 1), is_vertical=(h > w)
+                ) if (rep_h and target_ratio is not None) else None)
 
                 report_rows.append({
                     "archivo": file_path.name,
                     "fuente": source,
                     "angulo": f"{angle:+.2f}",
                     "confianza": f"{confidence:.2f}",
-                    "rotado": "Sí" if abs(angle) >= 0.3 else "No",
+                    "rotado": "Sí" if abs(angle) >= 0.4 else "No",
                     "rostros": couple["count"],
                     "closeup": "Sí" if is_closeup else "No",
                     "mult": f"{auto_mult:.2f}" if auto_mult else "-",
@@ -846,9 +1002,9 @@ if source_mode == "📁 Carpeta local":
 
 
 # ============================================================
-# FLUJO 2: SUBIR ARCHIVOS + REFERENCIA
+# FLUJO 2: SUBIR ARCHIVOS RAW + REFERENCIA
 # ============================================================
-else:
+elif source_mode == "⬆️ Subir archivos":
     uploaded = st.file_uploader(
         "Sube tus archivos RAW",
         type=["arw", "cr2", "cr3", "nef", "dng", "raf"],
@@ -867,7 +1023,6 @@ else:
 
     st.success(f"**{len(uploaded)} archivos** cargados.")
 
-    # --- Selección de referencia ---
     st.markdown("### 📸 1. Elige una foto de referencia")
     ref_names = [f.name for f in uploaded]
     ref_name = st.selectbox("Foto de referencia", ref_names, index=0, label_visibility="collapsed")
@@ -895,7 +1050,6 @@ else:
             "Darktable sí abrirá el RAW completo con normalidad."
         )
 
-    # --- Ajustes manuales ---
     st.markdown("### 🎛️ 2. Ajusta si lo necesitas")
     col_angle, col_focus = st.columns(2)
 
@@ -928,14 +1082,15 @@ else:
             else:
                 st.caption("⚠️ Sin rostro → centro")
 
-    # --- Preview ---
     st.markdown("### 👁️ 3. Vista previa")
     couple_preview = build_synthetic_couple(w, h, cx, cy) if use_manual_focus else couple_auto
     target_ratio = resolve_ratio(aspect_option, w, h)
 
     top, left, bottom, right = compute_smart_crop(
         w, h, rotation_ccw, target_ratio, couple_preview,
-        tightness=tightness, vertical_position=vertical_position
+        tightness=tightness,
+        vertical_position=vertical_position,
+        adaptive_vertical=adaptive_vertical
     )
 
     col_l, col_r = st.columns(2)
@@ -948,11 +1103,11 @@ else:
         cropped = preview_rotated_crop(ref_img, rotation_ccw, top, left, bottom, right)
         st.image(downscale(cropped), use_container_width=True)
 
-    # --- Diagnóstico ---
     with st.expander("🔬 Diagnóstico de la referencia"):
         rep_h = couple_preview.get("rep_face_h") or 0
-        auto_mult = (auto_multiplier_for_face(rep_h, h)
-                     if (rep_h and target_ratio is not None) else None)
+        auto_mult = (auto_multiplier_for_face(
+            rep_h, h, n_faces=couple_preview.get("count", 1), is_vertical=(h > w)
+        ) if (rep_h and target_ratio is not None) else None)
         st.json({
             "fuente_analisis": ref_source,
             "rostros_detectados": couple_preview["count"],
@@ -965,7 +1120,6 @@ else:
             "confianza_horizonte": round(auto_conf, 2),
         })
 
-    # --- Procesar lote ---
     st.markdown("### 🚀 4. Aplicar a todas las fotos")
     if st.button(f"GENERAR {len(uploaded)} XMPs", use_container_width=True, type="primary"):
         progress = st.progress(0)
@@ -1007,7 +1161,9 @@ else:
                     photo_ratio = resolve_ratio(aspect_option, iw, ih)
                     t, l, b, r = compute_smart_crop(
                         iw, ih, photo_angle, photo_ratio, couple,
-                        tightness=tightness, vertical_position=vertical_position
+                        tightness=tightness,
+                        vertical_position=vertical_position,
+                        adaptive_vertical=adaptive_vertical
                     )
 
                     xmp = build_xmp_content(photo_angle, t, l, b, r, ufile.name)
@@ -1018,7 +1174,7 @@ else:
                         "archivo": ufile.name,
                         "fuente": source,
                         "angulo": f"{photo_angle:+.2f}",
-                        "rotado": "Sí" if abs(photo_angle) >= 0.3 else "No",
+                        "rotado": "Sí" if abs(photo_angle) >= 0.4 else "No",
                         "rostros": couple["count"],
                         "closeup": "Sí" if is_closeup else "No",
                     })
@@ -1048,3 +1204,137 @@ else:
             mime="application/zip",
             use_container_width=True
         )
+
+
+# ============================================================
+# FLUJO 3: CALIBRAR ENTREGAS (JPEG / ZIP) — EN LÍNEA
+# ============================================================
+elif source_mode == "🧪 Calibrar entregas (JPEG/ZIP)":
+    st.caption(
+        "Sube fotos **ya entregadas** (JPEG/PNG/WebP) o un ZIP de una sesión. "
+        "Mide tu estilo real (multiplicador, posición del rostro, headroom) y lo compara "
+        "con las reglas actuales de la app."
+    )
+
+    cal_files = st.file_uploader(
+        "Sube JPEGs entregados o un ZIP",
+        type=["jpg", "jpeg", "png", "webp", "zip"],
+        accept_multiple_files=True,
+        key="cal_uploader"
+    )
+
+    if not cal_files:
+        st.info("""
+        **¿Cómo funciona?**
+        1. Descarga de Pixieset una sesión (mejor en ZIP, o varios JPEGs).
+        2. Súbela aquí (recomendado: 30–150 fotos por tanda).
+        3. La app calcula el resumen por tamaño de rostro/orientación y lo compara con las reglas actuales.
+        4. Descarga el CSV/JSON y compártelo para ajustar las constantes.
+        """)
+        st.stop()
+
+    image_items = []
+    for f in cal_files:
+        raw = f.getvalue()
+        if f.name.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    for zi in zf.infolist():
+                        if zi.is_dir():
+                            continue
+                        ext = Path(zi.filename).suffix.lower()
+                        if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+                            image_items.append((zi.filename, zf.read(zi)))
+            except Exception as e:
+                st.warning(f"No se pudo leer el ZIP {f.name}: {e}")
+        else:
+            image_items.append((f.name, raw))
+
+    st.success(f"**{len(image_items)} imágenes** listas para analizar.")
+    if len(image_items) > 200:
+        st.warning("⚠️ Más de 200 imágenes puede tardar y consumir memoria. Mejor dividir por sesión.")
+
+    if st.button("ANALIZAR ENTREGAS", use_container_width=True, type="primary"):
+        progress = st.progress(0)
+        status = st.empty()
+        rows = []
+
+        for i, (name, data) in enumerate(image_items):
+            status.text(f"Analizando ({i + 1}/{len(image_items)}): {name}")
+            try:
+                rows.append(analyze_entrega_image(name, data))
+            except Exception as e:
+                rows.append({"file": name, "error": str(e)})
+            progress.progress((i + 1) / len(image_items))
+
+        status.empty()
+        progress.empty()
+
+        if not rows:
+            st.error("No se pudo analizar ninguna imagen.")
+            st.stop()
+
+        summary = summarize_calibration(rows)
+
+        st.markdown("### 📊 Resumen")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Imágenes", summary["total"])
+        c2.metric("Con rostro útil", summary["with_faces"])
+        c3.metric("Sin rostro / fallidas", summary["total"] - summary["with_faces"])
+
+        st.markdown("**Distribución de ratios (top 10):**")
+        st.dataframe(
+            [{"ratio": k, "n": v} for k, v in summary["ratios"].items()],
+            use_container_width=True, hide_index=True
+        )
+
+        st.markdown("**Por tamaño del rostro y orientación:**")
+        bucket_rows = []
+        for k, v in summary["buckets"].items():
+            b, orient = k.rsplit("_", 1)
+            bucket_rows.append({"bucket": b, "orient": orient, **v})
+        if bucket_rows:
+            st.dataframe(bucket_rows, use_container_width=True, hide_index=True)
+        else:
+            st.warning("No se detectaron rostros útiles.")
+
+        st.markdown("**Por número de rostros:**")
+        byn_rows = [{"n_faces": k, **v} for k, v in summary["by_n_faces"].items()]
+        if byn_rows:
+            st.dataframe(byn_rows, use_container_width=True, hide_index=True)
+
+        csv_buf = io.StringIO()
+        keys = []
+        for r in rows:
+            for k in r.keys():
+                if k not in keys:
+                    keys.append(k)
+        writer = csv.DictWriter(csv_buf, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows(rows)
+
+        col_dl1, col_dl2 = st.columns(2)
+        with col_dl1:
+            st.download_button(
+                "⬇️ Descargar CSV completo",
+                csv_buf.getvalue().encode("utf-8"),
+                file_name="_calibration_report.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+        with col_dl2:
+            st.download_button(
+                "⬇️ Descargar resumen JSON",
+                json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8"),
+                file_name="_calibration_summary.json",
+                mime="application/json",
+                use_container_width=True
+            )
+
+        st.caption(
+            "Descarga el JSON (o copia las tablas de arriba) y compártelo para ajustar "
+            "`auto_multiplier_for_face()` y `vertical_position` en la app."
+        )
+
+        with st.expander("Ver tabla por foto (primeras 200)"):
+            st.dataframe(rows[:200], use_container_width=True)
