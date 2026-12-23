@@ -351,7 +351,7 @@ def build_synthetic_couple(w, h, cx_norm, cy_norm):
 
 
 # ============================================================
-# DETECCIÓN DE HORIZONTE CON CONFIANZA
+# DETECCIÓN DE HORIZONTE CON CONFIANZA (CORREGIDA)
 # ============================================================
 def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
                          is_closeup=False):
@@ -377,8 +377,10 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
     vertical_votes = 0.0
     horizontal_votes = 0.0
 
-    for line in lines:
-        x1, y1, x2, y2 = line[0]
+    # CORRECCIÓN: aplanar las líneas a forma (N, 4) para compatibilidad
+    # con OpenCV 4.x/5.x y evitar TypeError al desempaquetar.
+    for line in np.asarray(lines).reshape(-1, 4):
+        x1, y1, x2, y2 = line
         dx, dy = x2 - x1, y2 - y1
         length = math.hypot(dx, dy)
         if length < min_len:
