@@ -10,6 +10,7 @@ import zipfile
 import csv
 import tempfile
 import json
+import urllib.request
 from collections import defaultdict
 
 
@@ -41,22 +42,65 @@ st.markdown("""
 
 
 # ============================================================
-# CASCADAS DE ROSTROS
+# CASCADAS DE ROSTROS CON DESCARGA AUTOMÁTICA
 # ============================================================
+CASCADE_URLS = {
+    "haarcascade_frontalface_default.xml":
+        "https://raw.githubusercontent.com/opencv/opencv/4.x/data/haarcascades/haarcascade_frontalface_default.xml",
+    "haarcascade_frontalface_alt2.xml":
+        "https://raw.githubusercontent.com/opencv/opencv/4.x/data/haarcascades/haarcascade_frontalface_alt2.xml",
+    "haarcascade_profileface.xml":
+        "https://raw.githubusercontent.com/opencv/opencv/4.x/data/haarcascades/haarcascade_profileface.xml",
+}
+
+CASCADE_STATUS = {}
+
+
+def _download_cascade(name):
+    cache_dir = Path(tempfile.gettempdir()) / "alpha_omega_cascades"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = cache_dir / name
+    if dest.exists() and dest.stat().st_size > 1000:
+        return str(dest)
+    url = CASCADE_URLS.get(name)
+    if not url:
+        return None
+    try:
+        urllib.request.urlretrieve(url, str(dest))
+        if dest.exists() and dest.stat().st_size > 1000:
+            return str(dest)
+    except Exception:
+        pass
+    return None
+
+
 def _load_cascade(name):
     candidates = []
     if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
         candidates.append(os.path.join(cv2.data.haarcascades, name))
     candidates.append(os.path.join(os.path.dirname(cv2.__file__), "data", name))
+
     for p in candidates:
         if os.path.exists(p):
             c = cv2.CascadeClassifier(p)
             if not c.empty():
+                CASCADE_STATUS[name] = f"local: {p}"
                 return c
+
+    dl = _download_cascade(name)
+    if dl:
+        c = cv2.CascadeClassifier(dl)
+        if not c.empty():
+            CASCADE_STATUS[name] = f"descargada: {dl}"
+            return c
+
+    CASCADE_STATUS[name] = "NO DISPONIBLE"
     return None
+
 
 FACE_CASCADE_FRONTAL = _load_cascade("haarcascade_frontalface_default.xml")
 FACE_CASCADE_ALT = _load_cascade("haarcascade_frontalface_alt2.xml")
+FACE_CASCADE_PROFILE = _load_cascade("haarcascade_profileface.xml")
 
 
 # ============================================================
@@ -213,7 +257,7 @@ def load_image_rgb_from_bytes(data: bytes):
 
 
 # ============================================================
-# DETECCIÓN DE ROSTROS MULTI-ORIENTACIÓN
+# DETECCIÓN DE ROSTROS MULTI-ORIENTACIÓN + PERFIL
 # ============================================================
 def _nms_boxes(boxes, iou_thr=0.4):
     if not boxes:
@@ -238,12 +282,13 @@ def _nms_boxes(boxes, iou_thr=0.4):
 
 
 def detect_faces(img_rgb):
-    if FACE_CASCADE_FRONTAL is None and FACE_CASCADE_ALT is None:
+    frontal_cascades = [c for c in (FACE_CASCADE_FRONTAL, FACE_CASCADE_ALT) if c is not None]
+    if not frontal_cascades and FACE_CASCADE_PROFILE is None:
         return []
 
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     h0, w0 = gray.shape
-    scale = 1100.0 / max(h0, w0)
+    scale = 1000.0 / max(h0, w0)
     if scale < 1.0:
         gray_s = cv2.resize(gray, (int(w0 * scale), int(h0 * scale)))
     else:
@@ -252,7 +297,15 @@ def detect_faces(img_rgb):
 
     sh, sw = gray_s.shape
     all_boxes_s = []
-    cascades = [c for c in (FACE_CASCADE_FRONTAL, FACE_CASCADE_ALT) if c is not None]
+
+    def map_rot_to_gray(bx, by, bw, bh, angle, gw, gh):
+        if angle == 0:
+            return bx, by, bw, bh
+        if angle == 90:
+            return by, sw - (bx + bw), bh, bw
+        if angle == 270:
+            return sh - (by + bh), bx, bh, bw
+        return sw - (bx + bw), sh - (by + bh), bw, bh
 
     for angle in (0, 90, 270, 180):
         if angle == 0:
@@ -265,37 +318,39 @@ def detect_faces(img_rgb):
             g = cv2.rotate(gray_s, cv2.ROTATE_180)
 
         gh, gw = g.shape
-        dets = []
-        min_face = max(28, int(min(gh, gw) * 0.025))
-        for casc in cascades:
+        min_face = max(24, int(min(gh, gw) * 0.018))
+
+        # Frontales
+        for casc in frontal_cascades:
             faces = casc.detectMultiScale(
-                g, scaleFactor=1.08, minNeighbors=5,
+                g, scaleFactor=1.08, minNeighbors=4,
                 minSize=(min_face, min_face)
             )
-            if len(faces):
-                dets.extend(faces)
+            for (x, y, fw, fh) in faces:
+                bx, by, bw, bh = map_rot_to_gray(x, y, fw, fh, angle, gw, gh)
+                bx = max(0, min(int(bx), sw - 1))
+                by = max(0, min(int(by), sh - 1))
+                bw = max(1, min(int(bw), sw - bx))
+                bh = max(1, min(int(bh), sh - by))
+                all_boxes_s.append((bx, by, bw, bh))
 
-        for (x, y, fw, fh) in dets:
-            if angle == 0:
-                bx, by, bw, bh = x, y, fw, fh
-            elif angle == 90:
-                bx = y
-                by = sw - (x + fw)
-                bw, bh = fh, fw
-            elif angle == 270:
-                bx = sh - (y + fh)
-                by = x
-                bw, bh = fh, fw
-            else:
-                bx = sw - (x + fw)
-                by = sh - (y + fh)
-                bw, bh = fw, fh
-
-            bx = max(0, min(bx, sw - 1))
-            by = max(0, min(by, sh - 1))
-            bw = max(1, min(bw, sw - bx))
-            bh = max(1, min(bh, sh - by))
-            all_boxes_s.append((int(bx), int(by), int(bw), int(bh)))
+        # Perfiles (normal + espejo)
+        if FACE_CASCADE_PROFILE is not None:
+            for flip in (False, True):
+                gf = cv2.flip(g, 1) if flip else g
+                faces = FACE_CASCADE_PROFILE.detectMultiScale(
+                    gf, scaleFactor=1.08, minNeighbors=5,
+                    minSize=(min_face, min_face)
+                )
+                for (x, y, fw, fh) in faces:
+                    if flip:
+                        x = gw - (x + fw)
+                    bx, by, bw, bh = map_rot_to_gray(x, y, fw, fh, angle, gw, gh)
+                    bx = max(0, min(int(bx), sw - 1))
+                    by = max(0, min(int(by), sh - 1))
+                    bw = max(1, min(int(bw), sw - bx))
+                    bh = max(1, min(int(bh), sh - by))
+                    all_boxes_s.append((bx, by, bw, bh))
 
     all_boxes_s = _nms_boxes(all_boxes_s, iou_thr=0.35)
 
@@ -304,7 +359,7 @@ def detect_faces(img_rgb):
     for (x, y, w, h) in all_boxes_s:
         X, Y = int(x * inv), int(y * inv)
         W, H = int(w * inv), int(h * inv)
-        if W < w0 * 0.02 or H < h0 * 0.02:
+        if W < w0 * 0.012 or H < h0 * 0.012:
             continue
         result.append((X, Y, W, H))
     return result
@@ -372,7 +427,6 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
     vertical_votes = 0.0
     horizontal_votes = 0.0
 
-    # reshape(-1, 4): compatible con OpenCV 4.x y 5.x
     for line in np.asarray(lines).reshape(-1, 4):
         x1, y1, x2, y2 = line
         dx, dy = x2 - x1, y2 - y1
@@ -431,7 +485,7 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
 
 
 # ============================================================
-# GEOMETRÍA DEL RECORTE
+# GEOMETRÍA DEL RECORTE Y COMPOSICIÓN PROFESIONAL
 # ============================================================
 def _safe_area(w, h, angle_deg):
     rad = math.radians(abs(angle_deg))
@@ -487,19 +541,169 @@ def auto_multiplier_for_face(rep_face_h, h, n_faces=1, is_vertical=False):
     return float(np.clip(mult, 2.35, 11.5))
 
 
+def _power_targets(guide_mode, n_faces):
+    if guide_mode == "Regla de tercios":
+        pts = [
+            (1/3, 1/3, 1.0), (2/3, 1/3, 1.0),
+            (1/3, 2/3, 0.55), (2/3, 2/3, 0.55),
+            (0.5, 1/3, 0.85),
+        ]
+        if n_faces >= 2:
+            pts += [(1/3, 1/3, 1.2), (2/3, 1/3, 1.2)]
+        return pts
+
+    if guide_mode == "Retícula Phi (dorada)":
+        phi_low, phi_high = 0.382, 0.618
+        pts = [
+            (phi_low, phi_low, 1.05), (phi_high, phi_low, 1.05),
+            (phi_low, phi_high, 0.55), (phi_high, phi_high, 0.55),
+            (0.5, phi_low, 0.85),
+        ]
+        if n_faces >= 2:
+            pts += [(phi_low, phi_low, 1.2), (phi_high, phi_low, 1.2)]
+        return pts
+
+    if guide_mode == "Espiral dorada":
+        phi_low, phi_high = 0.382, 0.618
+        return [
+            (phi_high, phi_low, 1.15),
+            (phi_low, phi_low, 1.15),
+            (phi_high, phi_high, 0.95),
+            (phi_low, phi_high, 0.95),
+            (0.5, 0.382, 0.75),
+        ]
+
+    if guide_mode == "Triángulos dorados / Diagonal":
+        return [
+            (0.382, 0.382, 1.0), (0.618, 0.382, 1.0),
+            (0.5, 1/3, 0.9), (1/3, 0.5, 0.7), (2/3, 0.5, 0.7),
+        ]
+
+    if guide_mode == "Armonía central":
+        return [
+            (0.5, 0.5, 1.2),
+            (0.5, 0.382, 0.9),
+            (0.382, 0.5, 0.75), (0.618, 0.5, 0.75),
+        ]
+
+    return [
+        (1/3, 1/3, 1.0), (2/3, 1/3, 1.0),
+        (0.382, 0.382, 1.0), (0.618, 0.382, 1.0),
+        (0.5, 0.5, 0.65),
+    ]
+
+
+def _score_candidate(crop_rect, w, h, couple, guide_mode, ideal_mult,
+                     rep_h, horizon_strength=0.0):
+    x1, y1, x2, y2 = crop_rect
+    cw = max(1.0, x2 - x1)
+    ch = max(1.0, y2 - y1)
+
+    penalty = 0.0
+    bonus = 0.0
+
+    target_h = rep_h * ideal_mult
+    scale_err = abs(ch - target_h) / max(target_h, 1.0)
+    penalty += scale_err * 2.2
+
+    fx1, fy1, fx2, fy2 = couple["bbox_px"]
+    faces = couple.get("faces", [])
+    n_faces = couple.get("count", max(1, len(faces)))
+
+    if faces:
+        for (fx, fy, fw, fh) in faces:
+            safe_top = fy - fh * 0.55
+            safe_left = fx - fw * 0.35
+            safe_right = fx + fw + fw * 0.35
+            safe_bottom = fy + fh * 1.15
+
+            if x1 > safe_left or x2 < safe_right or y1 > safe_top or y2 < safe_bottom:
+                penalty += 6.0
+            if (safe_left - x1) / cw < 0.025 or (x2 - safe_right) / cw < 0.025:
+                penalty += 1.2
+            if (safe_top - y1) / ch < 0.025:
+                penalty += 1.2
+    else:
+        safe_top = fy1 - (fy2 - fy1) * 0.5
+        safe_bottom = fy2 + (fy2 - fy1) * 1.0
+        safe_left = fx1 - (fx2 - fx1) * 0.35
+        safe_right = fx2 + (fx2 - fx1) * 0.35
+        if x1 > safe_left or x2 < safe_right or y1 > safe_top or y2 < safe_bottom:
+            penalty += 4.5
+
+    group_cx = ((fx1 + fx2) / 2.0 - x1) / cw
+    group_cy = ((fy1 + fy2) / 2.0 - y1) / ch
+
+    targets = _power_targets(guide_mode, n_faces)
+
+    if n_faces >= 2:
+        left_faces = [f for f in faces if ((f[0] + f[2] / 2.0) - x1) / cw < 0.5]
+        right_faces = [f for f in faces if ((f[0] + f[2] / 2.0) - x1) / cw >= 0.5]
+        if left_faces and right_faces:
+            bonus += 0.45
+        penalty += abs(group_cx - 0.5) * 2.0
+        best_v = min(abs(group_cy - t[1]) for t in targets)
+        penalty += best_v * 2.0
+    else:
+        is_tight = (ch < target_h * 0.75)
+        if is_tight:
+            penalty += abs(group_cx - 0.5) * 1.2
+            penalty += abs(group_cy - 0.5) * 1.0
+        else:
+            best_pt = min(
+                abs(group_cx - t[0]) + abs(group_cy - t[1]) * 1.15
+                for t in targets
+            )
+            penalty += best_pt * 1.6
+
+    if horizon_strength > 0.55:
+        if 0.34 < group_cy < 0.44:
+            bonus += 0.25
+        if group_cy < 0.22:
+            penalty += 0.8
+
+    top_space = (fy1 - y1) / ch
+    if n_faces >= 3:
+        if top_space < 0.06:
+            penalty += 0.7
+    elif ch > rep_h * 3.0:
+        if top_space < 0.08:
+            penalty += 0.5
+        if top_space > 0.42:
+            penalty += 0.5
+
+    if n_faces == 1 and (h <= w) and rep_h / h < 0.10:
+        if y2 > h * 0.98:
+            bonus += 0.15
+        if (y2 - fy2) / ch < 0.08:
+            penalty += 0.9
+
+    score = bonus - penalty
+    return score, {
+        "scale_err": round(scale_err, 3),
+        "penalty": round(penalty, 3),
+        "bonus": round(bonus, 3),
+        "group_cx": round(group_cx, 3),
+        "group_cy": round(group_cy, 3),
+    }
+
+
 def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
                        tightness=1.0, vertical_position=0.30,
-                       adaptive_vertical=True):
+                       adaptive_vertical=True,
+                       composition_mode="Automático inteligente (recomendado)"):
     safe_w, safe_h = _safe_area(w, h, angle_deg)
     margin_x = (w - safe_w) / 2.0
     margin_y = (h - safe_h) / 2.0
 
     if target_ratio is None:
-        return (margin_y / h, margin_x / w,
-                (margin_y + safe_h) / h, (margin_x + safe_w) / w)
+        bounds = (margin_y / h, margin_x / w,
+                  (margin_y + safe_h) / h, (margin_x + safe_w) / w)
+        return bounds, {"guide": "Sin recorte", "score": None, "candidates": 0}
 
     if not couple["has_faces"]:
-        return compute_centered_crop(w, h, angle_deg, target_ratio, 0.5, 0.5)
+        bounds = compute_centered_crop(w, h, angle_deg, target_ratio, 0.5, 0.5)
+        return bounds, {"guide": composition_mode, "score": 0.0, "candidates": 1, "fallback": "centro"}
 
     fx1, fy1, fx2, fy2 = couple["bbox_px"]
     face_w = max(1, fx2 - fx1)
@@ -514,49 +718,178 @@ def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
     auto_mult = auto_multiplier_for_face(
         rep_h, h, n_faces=n_faces, is_vertical=(h > w)
     )
-    mult = auto_mult / max(tightness, 0.4)
+    base_mult = auto_mult / max(tightness, 0.4)
 
-    ratio_used = target_ratio
-    crop_h = rep_h * mult
-    crop_w = crop_h * ratio_used
+    scale_factors = [0.90, 1.0, 1.12]
+    if n_faces >= 3:
+        scale_factors = [0.88, 0.96, 1.05]
+    if rel > 0.22:
+        scale_factors = [0.88, 1.0, 1.10]
 
-    min_w_factor = 1.55 if n_faces >= 3 else 1.8
-    min_crop_w = face_w * min_w_factor
-    if crop_w < min_crop_w:
-        crop_w = min_crop_w
-        crop_h = crop_w / ratio_used
-
-    min_crop_h = rep_h * 2.2
-    if crop_h < min_crop_h:
-        crop_h = min_crop_h
-        crop_w = crop_h * ratio_used
-
-    if crop_w > safe_w:
-        crop_w = safe_w
-        crop_h = crop_w / ratio_used
-    if crop_h > safe_h:
-        crop_h = safe_h
-        crop_w = crop_h * ratio_used
-
-    vpos = vertical_position
+    v_candidates_base = [vertical_position, 0.333, 0.382, 0.28, 0.40]
+    if n_faces >= 2:
+        v_candidates_base = [0.28, 0.333, 0.382, 0.31]
     if adaptive_vertical:
         if h > w and rel < 0.08:
-            vpos = min(0.45, vpos + 0.06)
+            v_candidates_base = [v + 0.04 for v in v_candidates_base]
         if n_faces >= 3:
-            vpos = max(0.15, vpos - 0.03)
+            v_candidates_base = [max(0.18, v - 0.03) for v in v_candidates_base]
         if n_faces == 1 and rel < 0.10 and h <= w:
-            vpos = min(0.45, vpos + 0.04)
+            v_candidates_base = [v + 0.04 for v in v_candidates_base]
 
-    crop_top = face_cy - vpos * crop_h
-    crop_left = face_cx - crop_w / 2.0
+    h_candidates = [0.5, 0.382, 0.618, 0.333, 0.667]
+    if n_faces >= 2:
+        h_candidates = [0.5, 0.46, 0.54, 0.42, 0.58]
 
-    max_top = h - margin_y - crop_h
-    max_left = w - margin_x - crop_w
-    crop_top = max(margin_y, min(crop_top, max_top))
-    crop_left = max(margin_x, min(crop_left, max_left))
+    best_score = -1e9
+    best_rect = None
+    best_diag = None
+    total_candidates = 0
 
-    return (crop_top / h, crop_left / w,
-            (crop_top + crop_h) / h, (crop_left + crop_w) / w)
+    for sf in scale_factors:
+        mult = base_mult * sf
+        crop_h = rep_h * mult
+        crop_w = crop_h * target_ratio
+
+        min_w_factor = 1.55 if n_faces >= 3 else 1.8
+        if crop_w < face_w * min_w_factor:
+            crop_w = face_w * min_w_factor
+            crop_h = crop_w / target_ratio
+
+        if crop_w > safe_w:
+            crop_w = safe_w
+            crop_h = crop_w / target_ratio
+        if crop_h > safe_h:
+            crop_h = safe_h
+            crop_w = crop_h * target_ratio
+
+        for v_t in v_candidates_base:
+            crop_top = face_cy - v_t * crop_h
+            max_top = h - margin_y - crop_h
+            crop_top = max(margin_y, min(crop_top, max_top))
+
+            for h_t in h_candidates:
+                crop_left = face_cx - h_t * crop_w
+                max_left = w - margin_x - crop_w
+                crop_left = max(margin_x, min(crop_left, max_left))
+
+                rect = (crop_left, crop_top, crop_left + crop_w, crop_top + crop_h)
+                total_candidates += 1
+
+                score, diag = _score_candidate(
+                    rect, w, h, couple, composition_mode,
+                    base_mult, rep_h, horizon_strength=0.0
+                )
+                if score > best_score:
+                    best_score = score
+                    best_rect = rect
+                    best_diag = diag
+
+    if best_rect is None:
+        bounds = compute_centered_crop(w, h, angle_deg, target_ratio, 0.5, 0.5)
+        return bounds, {"guide": composition_mode, "score": 0.0, "candidates": total_candidates}
+
+    x1, y1, x2, y2 = best_rect
+    bounds = (y1 / h, x1 / w, y2 / h, x2 / w)
+    diag_out = {
+        "guide": composition_mode,
+        "score": round(best_score, 3),
+        "candidates": total_candidates,
+        **best_diag
+    }
+    return bounds, diag_out
+
+
+# ============================================================
+# DIBUJO DE RETÍCULAS DE COMPOSICIÓN
+# ============================================================
+def draw_composition_guide(img_rgb, guide_mode):
+    img = img_rgb.copy()
+    h, w = img.shape[:2]
+    color_rgb = (212, 175, 55)
+    thickness = max(1, int(min(w, h) / 420))
+
+    def line(p1, p2, dash=False):
+        if not dash:
+            cv2.line(img, p1, p2, color_rgb, thickness, cv2.LINE_AA)
+        else:
+            x1, y1 = p1
+            x2, y2 = p2
+            dist = math.hypot(x2 - x1, y2 - y1)
+            if dist < 1:
+                return
+            step = max(8, int(min(w, h) * 0.012))
+            n = int(dist / step)
+            for i in range(0, n, 2):
+                t0 = i / max(n, 1)
+                t1 = min(1.0, (i + 1) / max(n, 1))
+                a = (int(x1 + (x2 - x1) * t0), int(y1 + (y2 - y1) * t0))
+                b = (int(x1 + (x2 - x1) * t1), int(y1 + (y2 - y1) * t1))
+                cv2.line(img, a, b, color_rgb, thickness, cv2.LINE_AA)
+
+    if guide_mode == "Regla de tercios":
+        for f in (1/3, 2/3):
+            line((int(w * f), 0), (int(w * f), h))
+            line((0, int(h * f)), (w, int(h * f)))
+        for fx in (1/3, 2/3):
+            for fy in (1/3, 2/3):
+                cv2.circle(img, (int(w * fx), int(h * fy)),
+                           max(4, int(min(w, h) / 90)), color_rgb, -1, cv2.LINE_AA)
+
+    elif guide_mode == "Retícula Phi (dorada)":
+        for f in (0.382, 0.618):
+            line((int(w * f), 0), (int(w * f), h), dash=True)
+            line((0, int(h * f)), (w, int(h * f)), dash=True)
+        for fx in (0.382, 0.618):
+            for fy in (0.382, 0.618):
+                cv2.circle(img, (int(w * fx), int(h * fy)),
+                           max(4, int(min(w, h) / 90)), color_rgb, -1, cv2.LINE_AA)
+
+    elif guide_mode == "Espiral dorada":
+        phi = (1 + math.sqrt(5)) / 2
+        b = math.log(phi) / (math.pi / 2)
+        pole_x, pole_y = w * 0.618, h * 0.382
+        max_r = max(w, h) * 1.1
+        pts = []
+        for i in range(240):
+            theta = -6.0 * math.pi + (6.0 * math.pi) * (i / 239.0)
+            r = max_r * math.exp(b * theta)
+            x = pole_x + r * math.cos(theta)
+            y = pole_y + r * math.sin(theta)
+            pts.append((int(x), int(y)))
+        for i in range(len(pts) - 1):
+            cv2.line(img, pts[i], pts[i + 1], color_rgb, thickness, cv2.LINE_AA)
+        for f in (0.382, 0.618):
+            line((int(w * f), 0), (int(w * f), h), dash=True)
+            line((0, int(h * f)), (w, int(h * f)), dash=True)
+        cv2.circle(img, (int(pole_x), int(pole_y)),
+                   max(5, int(min(w, h) / 75)), color_rgb, -1, cv2.LINE_AA)
+
+    elif guide_mode == "Triángulos dorados / Diagonal":
+        line((0, 0), (w, h))
+        line((w, 0), (int(w * 0.5), int(h * 0.5)))
+        line((0, h), (int(w * 0.5), int(h * 0.5)))
+        line((0, h), (w, 0), dash=True)
+        line((0, int(h * 0.5)), (w, int(h * 0.5)), dash=True)
+
+    elif guide_mode == "Armonía central":
+        line((w // 2, 0), (w // 2, h))
+        line((0, h // 2), (w, h // 2))
+        for f in (0.382, 0.618):
+            line((int(w * f), 0), (int(w * f), h), dash=True)
+            line((0, int(h * f)), (w, int(h * f)), dash=True)
+        cv2.circle(img, (w // 2, h // 2), max(5, int(min(w, h) / 80)),
+                   color_rgb, -1, cv2.LINE_AA)
+
+    else:
+        for f in (1/3, 2/3):
+            line((int(w * f), 0), (int(w * f), h))
+            line((0, int(h * f)), (w, int(h * f)))
+        for f in (0.382, 0.618):
+            line((int(w * f), 0), (int(w * f), h), dash=True)
+            line((0, int(h * f)), (w, int(h * f)), dash=True)
+
+    return img
 
 
 # ============================================================
@@ -654,12 +987,12 @@ def resolve_ratio(option, w, h):
     if option == "Original (mantener proporción)":
         return w / float(h)
     if option.startswith("Auto"):
-        return (4 / 3) if w >= h else (3 / 4)
+        return (3 / 2) if w >= h else (2 / 3)
     mapping = {
-        "4:3 (Clásico Horizontal)": 4 / 3,
-        "3:4 (Retrato Vertical)": 3 / 4,
         "3:2 (Horizontal Clásico)": 3 / 2,
         "2:3 (Retrato Clásico)": 2 / 3,
+        "4:3 (Clásico Horizontal)": 4 / 3,
+        "3:4 (Retrato Vertical)": 3 / 4,
         "4:5 (Instagram Vertical)": 4 / 5,
         "16:9 (Cine / Pantalla)": 16 / 9,
         "1:1 (Cuadrado)": 1.0,
@@ -703,13 +1036,15 @@ def analyze_entrega_image(name, data):
         "closeup": "No",
         "current_app_mult": None,
         "mult_delta": None,
+        "dist_ro3": None,
+        "dist_phi": None,
     }
 
     if not faces:
         return base
 
     arr = np.array(faces)
-    arr = arr[arr[:, 3] >= h * 0.02]
+    arr = arr[arr[:, 3] >= h * 0.015]
     if len(arr) == 0:
         return base
 
@@ -721,6 +1056,14 @@ def analyze_entrega_image(name, data):
     rel = rep_h / float(h)
     n_faces = int(len(arr))
 
+    cx_norm = ((fx1 + fx2) / 2.0) / w
+    cy_norm = ((fy1 + fy2) / 2.0) / h
+
+    ro3_pts = [(1/3, 1/3), (2/3, 1/3), (1/3, 2/3), (2/3, 2/3)]
+    phi_pts = [(0.382, 0.382), (0.618, 0.382), (0.382, 0.618), (0.618, 0.618)]
+    dist_ro3 = min(math.hypot(cx_norm - x, cy_norm - y) for x, y in ro3_pts)
+    dist_phi = min(math.hypot(cx_norm - x, cy_norm - y) for x, y in phi_pts)
+
     app_mult = auto_multiplier_for_face(
         rep_h, h, n_faces=n_faces, is_vertical=(h > w)
     )
@@ -730,12 +1073,14 @@ def analyze_entrega_image(name, data):
         "n_faces": n_faces,
         "face_h_rel": round(rel, 4),
         "implied_mult": round(implied, 2),
-        "face_cy_norm": round(((fy1 + fy2) / 2.0) / h, 3),
-        "face_cx_norm": round(((fx1 + fx2) / 2.0) / w, 3),
+        "face_cy_norm": round(cy_norm, 3),
+        "face_cx_norm": round(cx_norm, 3),
         "headroom_norm": round(fy1 / h, 3),
         "closeup": "Sí" if rel > 0.22 else "No",
         "current_app_mult": round(float(app_mult), 2),
         "mult_delta": round(implied - float(app_mult), 2),
+        "dist_ro3": round(dist_ro3, 3),
+        "dist_phi": round(dist_phi, 3),
     })
     return base
 
@@ -751,6 +1096,7 @@ def summarize_calibration(rows):
         "buckets": {},
         "by_n_faces": {},
         "ratios": {},
+        "grid_alignment": {},
     }
 
     ratios = defaultdict(int)
@@ -782,6 +1128,17 @@ def summarize_calibration(rows):
             "n_images": len(items),
             "mult_real_median": round(float(np.median([i["implied_mult"] for i in items])), 2),
             "face_cy_norm_median": round(float(np.median([i["face_cy_norm"] for i in items])), 3),
+        }
+
+    if with_faces:
+        summary["grid_alignment"] = {
+            "dist_to_rule_of_thirds_median": round(
+                float(np.median([i["dist_ro3"] for i in with_faces])), 3
+            ),
+            "dist_to_phi_grid_median": round(
+                float(np.median([i["dist_phi"] for i in with_faces])), 3
+            ),
+            "nota": "Menor distancia = tus entregas se alinean más con esa retícula."
         }
 
     return summary
@@ -820,7 +1177,7 @@ def analyze_reference_cached(data_bytes, max_angle, min_confidence,
 # INTERFAZ — SIDEBAR
 # ============================================================
 st.title("Alpha & Omega — Enderezado y Recorte 100% RAW para Darktable")
-st.caption("Genera archivos sidecar (.ARW.xmp) sin alterar tus originales. Calibrado con 25 referencias.")
+st.caption("Composición profesional (Tercios / Phi / Espiral / Triángulos) + sidecar .ARW.xmp.")
 
 with st.sidebar:
     st.header("Configuración")
@@ -840,12 +1197,12 @@ with st.sidebar:
     aspect_option = st.selectbox(
         "Proporción de recorte",
         [
-            "Auto (4:3 horiz / 3:4 vert)",
+            "Auto (3:2 horiz / 2:3 vert)",
             "Original (mantener proporción)",
-            "4:3 (Clásico Horizontal)",
-            "3:4 (Retrato Vertical)",
             "3:2 (Horizontal Clásico)",
             "2:3 (Retrato Clásico)",
+            "4:3 (Clásico Horizontal)",
+            "3:4 (Retrato Vertical)",
             "4:5 (Instagram Vertical)",
             "16:9 (Cine / Pantalla)",
             "1:1 (Cuadrado)",
@@ -855,7 +1212,23 @@ with st.sidebar:
     enable_face_center = st.checkbox("Detectar rostros automáticamente", value=True)
 
     st.divider()
-    st.subheader("3. Estilo de encuadre")
+    st.subheader("3. Composición profesional")
+    composition_mode = st.selectbox(
+        "Guía de composición",
+        [
+            "Automático inteligente (recomendado)",
+            "Regla de tercios",
+            "Retícula Phi (dorada)",
+            "Espiral dorada",
+            "Triángulos dorados / Diagonal",
+            "Armonía central"
+        ],
+        help="El motor genera múltiples candidatos de recorte y elige el que mejor cumple la retícula sin cortar rostros ni sombreros."
+    )
+    show_guides = st.checkbox("Mostrar líneas de composición en la vista previa", value=True)
+
+    st.divider()
+    st.subheader("4. Estilo de encuadre")
     tightness = st.slider(
         "Ajuste de encuadre",
         0.7, 1.5, 1.0, 0.05,
@@ -865,16 +1238,11 @@ with st.sidebar:
     )
     vertical_position = st.slider(
         "Posición vertical base de los rostros",
-        0.15, 0.45, 0.30, 0.01,
-        help="0.30 = tercio superior. El modo adaptativo ajusta automáticamente en vertical/grupo/propuesta."
+        0.15, 0.45, 0.30, 0.01
     )
     adaptive_vertical = st.checkbox(
-        "Headroom adaptativo (vertical / grupo / un solo rostro)",
+        "Headroom adaptativo (vertical / grupo / propuesta)",
         value=True
-    )
-    st.caption(
-        "📐 Reglas calibradas: 4:3/3:4 por defecto, multiplicador 2.4×–11.5× según escala del rostro, "
-        "detección multi-orientación y protección contra falsos horizontes en interiores."
     )
 
     st.divider()
@@ -953,19 +1321,16 @@ if source_mode == "📁 Carpeta local":
                     angle, confidence = 0.0, 0.0
 
                 target_ratio = resolve_ratio(aspect_option, w, h)
-                top, left, bottom, right = compute_smart_crop(
+                (top, left, bottom, right), comp_diag = compute_smart_crop(
                     w, h, angle, target_ratio, couple,
                     tightness=tightness,
                     vertical_position=vertical_position,
-                    adaptive_vertical=adaptive_vertical
+                    adaptive_vertical=adaptive_vertical,
+                    composition_mode=composition_mode
                 )
 
                 write_darktable_xmp(file_path, angle, top, left, bottom, right)
                 processed += 1
-
-                auto_mult = (auto_multiplier_for_face(
-                    rep_h, h, n_faces=couple.get("count", 1), is_vertical=(h > w)
-                ) if (rep_h and target_ratio is not None) else None)
 
                 report_rows.append({
                     "archivo": file_path.name,
@@ -975,15 +1340,15 @@ if source_mode == "📁 Carpeta local":
                     "rotado": "Sí" if abs(angle) >= 0.4 else "No",
                     "rostros": couple["count"],
                     "closeup": "Sí" if is_closeup else "No",
-                    "mult": f"{auto_mult:.2f}" if auto_mult else "-",
+                    "guia": comp_diag.get("guide", ""),
+                    "score": comp_diag.get("score", ""),
                 })
 
                 if idx < 15:
                     with log_area:
                         st.write(
-                            f"**{file_path.name}** | Fuente: `{source}` | "
-                            f"Ángulo: `{angle:+.2f}°` (conf. `{confidence:.2f}`) | "
-                            f"Rostros: `{couple['count']}`"
+                            f"**{file_path.name}** | Ángulo: `{angle:+.2f}°` (conf. `{confidence:.2f}`) | "
+                            f"Rostros: `{couple['count']}` | Guía: `{comp_diag.get('guide')}`"
                         )
             except Exception as e:
                 st.error(f"Error con {file_path.name}: {e}")
@@ -1015,7 +1380,7 @@ elif source_mode == "⬆️ Subir archivos":
         st.info("""
         **¿Cómo funciona?**
         1. Sube tus RAW.
-        2. Elige una **foto de referencia** para ver exactamente el recorte y enderezado.
+        2. Elige una **foto de referencia** para ver exactamente el recorte y la retícula de composición.
         3. Ajusta si lo necesitas (ángulo manual, punto de enfoque manual).
         4. Genera y descarga un ZIP con los `.ARW.xmp`.
         """)
@@ -1086,11 +1451,12 @@ elif source_mode == "⬆️ Subir archivos":
     couple_preview = build_synthetic_couple(w, h, cx, cy) if use_manual_focus else couple_auto
     target_ratio = resolve_ratio(aspect_option, w, h)
 
-    top, left, bottom, right = compute_smart_crop(
+    (top, left, bottom, right), comp_diag_preview = compute_smart_crop(
         w, h, rotation_ccw, target_ratio, couple_preview,
         tightness=tightness,
         vertical_position=vertical_position,
-        adaptive_vertical=adaptive_vertical
+        adaptive_vertical=adaptive_vertical,
+        composition_mode=composition_mode
     )
 
     col_l, col_r = st.columns(2)
@@ -1101,21 +1467,15 @@ elif source_mode == "⬆️ Subir archivos":
     with col_r:
         st.markdown("**Resultado tras rotar y recortar**")
         cropped = preview_rotated_crop(ref_img, rotation_ccw, top, left, bottom, right)
-        st.image(downscale(cropped), use_container_width=True)
+        cropped_show = draw_composition_guide(cropped, composition_mode) if show_guides else cropped
+        st.image(downscale(cropped_show), use_container_width=True)
 
     with st.expander("🔬 Diagnóstico de la referencia"):
-        rep_h = couple_preview.get("rep_face_h") or 0
-        auto_mult = (auto_multiplier_for_face(
-            rep_h, h, n_faces=couple_preview.get("count", 1), is_vertical=(h > w)
-        ) if (rep_h and target_ratio is not None) else None)
         st.json({
             "fuente_analisis": ref_source,
             "rostros_detectados": couple_preview["count"],
             "manual_sintetico": couple_preview.get("synthetic", False),
-            "altura_rostro_px": round(rep_h, 1),
-            "altura_relativa": f"{(rep_h / h * 100):.1f}%" if rep_h else "N/A",
-            "closeup": bool(rep_h and rep_h / h > 0.22),
-            "multiplicador_auto": round(auto_mult, 2) if auto_mult else None,
+            "composicion": comp_diag_preview,
             "angulo_auto": round(auto_horizon, 2),
             "confianza_horizonte": round(auto_conf, 2),
         })
@@ -1159,11 +1519,12 @@ elif source_mode == "⬆️ Subir archivos":
                         photo_angle = 0.0
 
                     photo_ratio = resolve_ratio(aspect_option, iw, ih)
-                    t, l, b, r = compute_smart_crop(
+                    (t, l, b, r), comp_diag = compute_smart_crop(
                         iw, ih, photo_angle, photo_ratio, couple,
                         tightness=tightness,
                         vertical_position=vertical_position,
-                        adaptive_vertical=adaptive_vertical
+                        adaptive_vertical=adaptive_vertical,
+                        composition_mode=composition_mode
                     )
 
                     xmp = build_xmp_content(photo_angle, t, l, b, r, ufile.name)
@@ -1177,6 +1538,7 @@ elif source_mode == "⬆️ Subir archivos":
                         "rotado": "Sí" if abs(photo_angle) >= 0.4 else "No",
                         "rostros": couple["count"],
                         "closeup": "Sí" if is_closeup else "No",
+                        "guia": comp_diag.get("guide", ""),
                     })
                 except Exception as e:
                     errors.append(f"{ufile.name}: {e}")
@@ -1212,9 +1574,16 @@ elif source_mode == "⬆️ Subir archivos":
 elif source_mode == "🧪 Calibrar entregas (JPEG/ZIP)":
     st.caption(
         "Sube fotos **ya entregadas** (JPEG/PNG/WebP) o un ZIP de una sesión. "
-        "Mide tu estilo real (multiplicador, posición del rostro, headroom) y lo compara "
-        "con las reglas actuales de la app."
+        "Mide tu estilo real (multiplicador, posición del rostro, headroom) y su alineación "
+        "con Tercios / Phi para ajustar el motor."
     )
+
+    with st.expander("🩺 Estado del detector de rostros (revisa esto si salen 0 rostros)"):
+        st.write(f"**OpenCV:** `{cv2.__version__}`")
+        for k, v in CASCADE_STATUS.items():
+            icon = "✅" if v != "NO DISPONIBLE" else "❌"
+            st.write(f"{icon} `{k}` → `{v}`")
+        st.caption("Si alguna cascada aparece como NO DISPONIBLE, la descarga automática desde GitHub falló o no hay salida a internet.")
 
     cal_files = st.file_uploader(
         "Sube JPEGs entregados o un ZIP",
@@ -1228,8 +1597,8 @@ elif source_mode == "🧪 Calibrar entregas (JPEG/ZIP)":
         **¿Cómo funciona?**
         1. Descarga de Pixieset una sesión (mejor en ZIP, o varios JPEGs).
         2. Súbela aquí (recomendado: 30–150 fotos por tanda).
-        3. La app calcula el resumen por tamaño de rostro/orientación y lo compara con las reglas actuales.
-        4. Descarga el CSV/JSON y compártelo para ajustar las constantes.
+        3. La app calcula el resumen por tamaño de rostro/orientación y qué retícula usas más.
+        4. Descarga el CSV/JSON para ajustar las constantes.
         """)
         st.stop()
 
@@ -1251,8 +1620,18 @@ elif source_mode == "🧪 Calibrar entregas (JPEG/ZIP)":
             image_items.append((f.name, raw))
 
     st.success(f"**{len(image_items)} imágenes** listas para analizar.")
-    if len(image_items) > 200:
-        st.warning("⚠️ Más de 200 imágenes puede tardar y consumir memoria. Mejor dividir por sesión.")
+
+    # Vista previa de prueba del primer archivo para confirmar detección
+    if image_items:
+        test_name, test_data = image_items[0]
+        test_img = load_image_rgb_from_bytes(test_data)
+        if test_img is not None:
+            test_faces = detect_faces(test_img)
+            preview = test_img.copy()
+            for (fx, fy, fw, fh) in test_faces:
+                cv2.rectangle(preview, (fx, fy), (fx + fw, fy + fh), (0, 255, 0), 4)
+            st.markdown(f"**Prueba de detección en `{test_name}`:** {len(test_faces)} rostro(s) detectado(s)")
+            st.image(downscale(preview, 700), use_container_width=True)
 
     if st.button("ANALIZAR ENTREGAS", use_container_width=True, type="primary"):
         progress = st.progress(0)
@@ -1276,11 +1655,23 @@ elif source_mode == "🧪 Calibrar entregas (JPEG/ZIP)":
 
         summary = summarize_calibration(rows)
 
+        if summary["with_faces"] == 0:
+            st.error(
+                "⚠️ Se analizaron las imágenes pero **0 rostros fueron detectados**. "
+                "Revisa el panel **🩺 Estado del detector de rostros** arriba. "
+                "Si las cascadas dicen NO DISPONIBLE, es un bloqueo de red del contenedor; "
+                "si dicen OK, mira la prueba de detección para ver si las caras son muy pequeñas o de perfil extremo."
+            )
+
         st.markdown("### 📊 Resumen")
         c1, c2, c3 = st.columns(3)
         c1.metric("Imágenes", summary["total"])
         c2.metric("Con rostro útil", summary["with_faces"])
         c3.metric("Sin rostro / fallidas", summary["total"] - summary["with_faces"])
+
+        if summary.get("grid_alignment"):
+            st.markdown("**Alineación con retículas clásicas en tus entregas:**")
+            st.json(summary["grid_alignment"])
 
         st.markdown("**Distribución de ratios (top 10):**")
         st.dataframe(
@@ -1330,11 +1721,6 @@ elif source_mode == "🧪 Calibrar entregas (JPEG/ZIP)":
                 mime="application/json",
                 use_container_width=True
             )
-
-        st.caption(
-            "Descarga el JSON (o copia las tablas de arriba) y compártelo para ajustar "
-            "`auto_multiplier_for_face()` y `vertical_position` en la app."
-        )
 
         with st.expander("Ver tabla por foto (primeras 200)"):
             st.dataframe(rows[:200], use_container_width=True)
