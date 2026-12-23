@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 from pathlib import Path
 import math
+import os
 
 # --- CONFIGURACIÓN DE PÁGINA ---
 st.set_page_config(
@@ -29,7 +30,13 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-FACE_CASCADE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+# Carga segura del clasificador de rostros (compatible con Streamlit Cloud / headless)
+if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+    _cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+else:
+    _cascade_path = os.path.join(os.path.dirname(cv2.__file__), "data", "haarcascade_frontalface_default.xml")
+
+FACE_CASCADE = cv2.CascadeClassifier(_cascade_path) if os.path.exists(_cascade_path) else None
 
 # --- FUNCIONES DE ANÁLISIS ---
 
@@ -77,6 +84,9 @@ def detect_horizon_angle(img_rgb, max_angle=7.0):
     return float(np.median(angles))
 
 def detect_subject_center_norm(img_rgb):
+    if FACE_CASCADE is None or FACE_CASCADE.empty():
+        return 0.5, 0.5, False
+
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape
     scale = 1000.0 / max(h, w)
