@@ -1,0 +1,7 @@
+fotos_raw/
+*.ARW
+*.arw
+*.xmp
+__pycache__/
+venv/
+.venv/
