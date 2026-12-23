@@ -8,6 +8,7 @@ import os
 import io
 import zipfile
 import csv
+import tempfile
 from collections import defaultdict
 
 
@@ -58,22 +59,155 @@ FACE_CASCADE_ALT = _load_cascade("haarcascade_frontalface_alt2.xml")
 
 
 # ============================================================
-# CARGA DE RAW
+# CARGA DE RAW CON FALLBACK A JPEG INCORPORADO
 # ============================================================
+def _jpeg_end_from_soi(data: bytes, start: int) -> int:
+    """Devuelve el índice final (exclusivo) del JPEG que empieza en `start` (FF D8), o -1."""
+    n = len(data)
+    pos = start + 2
+    while pos + 1 < n:
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos + 1 < n and data[pos + 1] == 0xFF:
+            pos += 1
+        if pos + 1 >= n:
+            break
+        marker = data[pos + 1]
+        if marker == 0xD9:  # EOI
+            return pos + 2
+        if marker == 0xDA:  # SOS: empieza entropía, buscar EOI
+            eoi = data.find(b"\xff\xd9", pos + 2)
+            return eoi + 2 if eoi != -1 else -1
+        if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            pos += 2
+            continue
+        if marker in (0xD8, 0x00):
+            pos += 2
+            continue
+        if pos + 3 < n:
+            seg_len = int.from_bytes(data[pos + 2:pos + 4], "big")
+            if seg_len < 2:
+                pos += 2
+            else:
+                pos += 2 + seg_len
+        else:
+            break
+    return -1
+
+
+def extract_embedded_preview_rgb(data: bytes):
+    """Busca el JPEG embebido más grande dentro del RAW y lo devuelve en RGB."""
+    best_rgb = None
+    best_area = 0
+    pos = 0
+    n = len(data)
+    seen = 0
+
+    while pos < n:
+        start = data.find(b"\xff\xd8\xff", pos)
+        if start == -1:
+            break
+        end = _jpeg_end_from_soi(data, start)
+        if end == -1:
+            pos = start + 3
+            continue
+        jpeg_bytes = data[start:end]
+        pos = end
+        seen += 1
+        if seen > 20:
+            break
+
+        try:
+            from PIL import Image, ImageOps
+            im = Image.open(io.BytesIO(jpeg_bytes))
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            if w * h > best_area:
+                best_rgb = np.array(im.convert("RGB"))
+                best_area = w * h
+        except Exception:
+            try:
+                arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+                img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img_bgr is not None:
+                    h, w = img_bgr.shape[:2]
+                    if w * h > best_area:
+                        best_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+                        best_area = w * h
+            except Exception:
+                pass
+
+    return best_rgb
+
+
+def load_raw_from_bytes_detailed(data: bytes):
+    """
+    Devuelve (rgb, fuente).
+    Orden:
+      1) JPEG incrustado en el RAW (rápido, no depende de LibRaw).
+      2) rawpy desde BytesIO.
+      3) rawpy desde archivo temporal .arw.
+      4) JPEG incrustado aunque sea pequeño.
+    """
+    preview = extract_embedded_preview_rgb(data)
+    if preview is not None:
+        h, w = preview.shape[:2]
+        if min(w, h) >= 400:
+            return preview, "jpeg_embebido"
+
+    try:
+        with rawpy.imread(io.BytesIO(data)) as raw:
+            rgb = raw.postprocess(
+                use_camera_wb=True, half_size=True,
+                no_auto_bright=False, output_bps=8
+            )
+        return rgb, "rawpy_buffer"
+    except Exception:
+        pass
+
+    tmp_path = None
+    last_err = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".arw") as tf:
+            tf.write(data)
+            tmp_path = tf.name
+        with rawpy.imread(tmp_path) as raw:
+            rgb = raw.postprocess(
+                use_camera_wb=True, half_size=True,
+                no_auto_bright=False, output_bps=8
+            )
+        return rgb, "rawpy_tempfile"
+    except Exception as e:
+        last_err = e
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    if preview is not None:
+        return preview, "jpeg_embebido_pequeno"
+
+    raise ValueError(
+        f"No se pudo leer el RAW. rawpy falló ({last_err}) y no se encontró JPEG incrustado."
+    )
+
+
 def load_raw_from_bytes(data):
-    with rawpy.imread(io.BytesIO(data)) as raw:
-        return raw.postprocess(
-            use_camera_wb=True, half_size=True,
-            no_auto_bright=False, output_bps=8
-        )
+    img, _ = load_raw_from_bytes_detailed(data)
+    return img
+
+
+def load_raw_preview_detailed(file_path):
+    data = Path(file_path).read_bytes()
+    return load_raw_from_bytes_detailed(data)
 
 
 def load_raw_preview(file_path):
-    with rawpy.imread(str(file_path)) as raw:
-        return raw.postprocess(
-            use_camera_wb=True, half_size=True,
-            no_auto_bright=False, output_bps=8
-        )
+    img, _ = load_raw_preview_detailed(file_path)
+    return img
 
 
 # ============================================================
@@ -146,7 +280,6 @@ def detect_faces(img_rgb):
             if len(faces):
                 dets.extend(faces)
 
-        # Mapear coordenadas de vuelta a gray_s
         for (x, y, fw, fh) in dets:
             if angle == 0:
                 bx, by, bw, bh = x, y, fw, fh
@@ -158,7 +291,7 @@ def detect_faces(img_rgb):
                 bx = sh - (y + fh)
                 by = x
                 bw, bh = fh, fw
-            else:  # 180
+            else:
                 bx = sw - (x + fw)
                 by = sh - (y + fh)
                 bw, bh = fw, fh
@@ -222,11 +355,6 @@ def build_synthetic_couple(w, h, cx_norm, cy_norm):
 # ============================================================
 def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
                          is_closeup=False):
-    """
-    Devuelve (angle_deg, confidence).
-    angle_deg positivo = rotar en sentido antihorario (cv2).
-    Si confidence < min_confidence → (0.0, confidence).
-    """
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape
     scale = 1200.0 / max(h, w)
@@ -284,7 +412,6 @@ def detect_horizon_angle(img_rgb, max_angle=7.0, min_confidence=0.42,
     total_support = sum(bins.values())
     confidence = total_w / total_support if total_support > 0 else 0.0
 
-    # Penalizar si dominan verticales (bosques, setos, sábanas con arrugas)
     if vertical_votes > horizontal_votes * 3.0 and horizontal_votes < sw * 0.5:
         confidence *= 0.8
 
@@ -342,12 +469,6 @@ def compute_centered_crop(w, h, angle_deg, target_ratio, cx_norm=0.5, cy_norm=0.
 
 
 def auto_multiplier_for_face(rep_face_h, h):
-    """
-    Multiplicador adaptativo calibrado con 16 referencias:
-      - rostro pequeño (cuerpo entero/caballo/playa): ~6-7×
-      - rostro medio (pareja torso/rodillas): ~4-5.5×
-      - rostro grande (close-up mamá/bebé): ~2.35-3.5×
-    """
     rel = rep_face_h / float(h)
     mult = 8.2 - 26.0 * rel
     return float(np.clip(mult, 2.35, 7.2))
@@ -355,17 +476,10 @@ def auto_multiplier_for_face(rep_face_h, h):
 
 def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
                        tightness=1.0, vertical_position=0.30):
-    """
-    Recorte calibrado con fotos de boda, familia y bebés.
-      - vertical_position=0.30 → rostros en tercio superior con headroom para sombreros/tocados.
-      - Multiplicador adaptativo según tamaño relativo del rostro.
-      - target_ratio=None → solo enderezar (recorte mínimo de seguridad).
-    """
     safe_w, safe_h = _safe_area(w, h, angle_deg)
     margin_x = (w - safe_w) / 2.0
     margin_y = (h - safe_h) / 2.0
 
-    # target_ratio=None → "Sin recorte (solo enderezar)"
     if target_ratio is None:
         return (margin_y / h, margin_x / w,
                 (margin_y + safe_h) / h, (margin_x + safe_w) / w)
@@ -388,19 +502,16 @@ def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
     crop_h = rep_h * mult
     crop_w = crop_h * ratio_used
 
-    # Asegurar que el grupo de rostros quepa horizontalmente
     min_crop_w = face_w * 1.8
     if crop_w < min_crop_w:
         crop_w = min_crop_w
         crop_h = crop_w / ratio_used
 
-    # Asegurar altura mínima (cabeza + hombros)
     min_crop_h = rep_h * 2.2
     if crop_h < min_crop_h:
         crop_h = min_crop_h
         crop_w = crop_h * ratio_used
 
-    # Clamp al área segura manteniendo ratio
     if crop_w > safe_w:
         crop_w = safe_w
         crop_h = crop_w / ratio_used
@@ -408,7 +519,6 @@ def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
         crop_h = safe_h
         crop_w = crop_h * ratio_used
 
-    # Posición: rostros en tercio superior, centrado horizontal
     crop_top = face_cy - vertical_position * crop_h
     crop_left = face_cx - crop_w / 2.0
 
@@ -425,7 +535,7 @@ def compute_smart_crop(w, h, angle_deg, target_ratio, couple,
 # XMP
 # ============================================================
 def build_xmp_content(rotation_ccw, top, left, bottom, right, raw_filename):
-    dt_angle = -rotation_ccw  # Adobe/Camera Raw usa signo horario
+    dt_angle = -rotation_ccw
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 4.4.0-Exiv2">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -511,7 +621,6 @@ def downscale(img, max_dim=1400):
 
 
 def resolve_ratio(option, w, h):
-    """Devuelve ratio float, o None si 'Sin recorte (solo enderezar)'."""
     if option == "Sin recorte (solo enderezar)":
         return None
     if option == "Original (mantener proporción)":
@@ -534,7 +643,7 @@ def resolve_ratio(option, w, h):
 @st.cache_data(show_spinner=False, max_entries=6)
 def analyze_reference_cached(data_bytes, max_angle, min_confidence,
                               enable_straighten, enable_face_center):
-    img = load_raw_from_bytes(data_bytes)
+    img, source = load_raw_from_bytes_detailed(data_bytes)
     h, w = img.shape[:2]
 
     if enable_face_center:
@@ -554,7 +663,7 @@ def analyze_reference_cached(data_bytes, max_angle, min_confidence,
     else:
         horizon, conf = 0.0, 0.0
 
-    return img, couple, horizon, conf, is_closeup
+    return img, couple, horizon, conf, is_closeup, source
 
 
 # ============================================================
@@ -609,7 +718,7 @@ with st.sidebar:
     )
     st.caption(
         "📐 Reglas calibradas: rostros en tercio superior (~30%), "
-        "multiplicador adaptativo según escala del rostro (close-up vs cuerpo entero), "
+        "multiplicador adaptativo según escala del rostro, "
         "detección multi-orientación para bebés acostados de lado."
     )
 
@@ -667,7 +776,7 @@ if source_mode == "📁 Carpeta local":
                 continue
 
             try:
-                img = load_raw_preview(file_path)
+                img, source = load_raw_preview_detailed(file_path)
                 h, w = img.shape[:2]
 
                 if enable_face_center:
@@ -702,6 +811,7 @@ if source_mode == "📁 Carpeta local":
 
                 report_rows.append({
                     "archivo": file_path.name,
+                    "fuente": source,
                     "angulo": f"{angle:+.2f}",
                     "confianza": f"{confidence:.2f}",
                     "rotado": "Sí" if abs(angle) >= 0.3 else "No",
@@ -712,18 +822,11 @@ if source_mode == "📁 Carpeta local":
 
                 if idx < 15:
                     with log_area:
-                        if auto_mult:
-                            st.write(
-                                f"**{file_path.name}** | Ángulo: `{angle:+.2f}°` "
-                                f"(conf. `{confidence:.2f}`) | Rostros: `{couple['count']}` | "
-                                f"Mult: `{auto_mult:.1f}x`"
-                            )
-                        else:
-                            st.write(
-                                f"**{file_path.name}** | Ángulo: `{angle:+.2f}°` "
-                                f"(conf. `{confidence:.2f}`) | Rostros: `{couple['count']}` | "
-                                f"Modo: sin recorte facial"
-                            )
+                        st.write(
+                            f"**{file_path.name}** | Fuente: `{source}` | "
+                            f"Ángulo: `{angle:+.2f}°` (conf. `{confidence:.2f}`) | "
+                            f"Rostros: `{couple['count']}`"
+                        )
             except Exception as e:
                 st.error(f"Error con {file_path.name}: {e}")
 
@@ -738,10 +841,6 @@ if source_mode == "📁 Carpeta local":
             st.caption(f"📄 Reporte guardado en `{report_path}`")
 
         status_text.success(f"✅ Listo. Se generaron {processed} archivos .ARW.xmp.")
-        st.caption(
-            "⚠️ Abre una foto en Darktable y verifica si el recorte/rotación se aplica. "
-            "Si no, hay que cambiar el XMP al historial nativo de Darktable."
-        )
 
 
 # ============================================================
@@ -765,8 +864,6 @@ else:
         st.stop()
 
     st.success(f"**{len(uploaded)} archivos** cargados.")
-    if len(uploaded) > 20:
-        st.warning(f"⚠️ Procesar {len(uploaded)} RAW puede tardar varios minutos.")
 
     # --- Selección de referencia ---
     st.markdown("### 📸 1. Elige una foto de referencia")
@@ -776,7 +873,8 @@ else:
     ref_bytes = ref_file.getvalue()
 
     with st.spinner(f"Analizando {ref_name}..."):
-        ref_img, couple_auto, auto_horizon, auto_conf, is_closeup_auto = analyze_reference_cached(
+        (ref_img, couple_auto, auto_horizon, auto_conf,
+         is_closeup_auto, ref_source) = analyze_reference_cached(
             ref_bytes, max_angle, min_confidence,
             enable_straighten, enable_face_center
         )
@@ -789,6 +887,12 @@ else:
         else:
             auto_cx, auto_cy = 0.5, 0.5
 
+    if ref_source.startswith("jpeg_embebido"):
+        st.caption(
+            f"ℹ️ Análisis hecho con la vista previa JPEG incrustada (`{ref_source}`). "
+            "Darktable sí abrirá el RAW completo con normalidad."
+        )
+
     # --- Ajustes manuales ---
     st.markdown("### 🎛️ 2. Ajusta si lo necesitas")
     col_angle, col_focus = st.columns(2)
@@ -799,16 +903,13 @@ else:
         if use_manual_angle:
             rotation_ccw = st.slider(
                 "Rotación (°)", -max_angle, max_angle,
-                float(auto_horizon), 0.1,
-                help="Positivo = antihorario. Negativo = horario."
+                float(auto_horizon), 0.1
             )
             st.caption("→ Se aplicará a TODAS las fotos.")
         else:
             rotation_ccw = auto_horizon
             st.metric("Rotación automática", f"{rotation_ccw:+.2f}°")
             st.caption(f"Confianza del horizonte: {auto_conf:.2f}")
-            if is_closeup_auto:
-                st.caption("🔍 Close-up detectado: umbral de confianza elevado")
 
     with col_focus:
         st.markdown("**Punto de enfoque**")
@@ -822,10 +923,8 @@ else:
             st.metric("Enfoque automático", f"({cx:.2f}, {cy:.2f})")
             if couple_auto["has_faces"]:
                 st.caption(f"✓ {couple_auto['count']} rostro(s) detectado(s)")
-            elif enable_face_center:
-                st.caption("⚠️ Sin rostro → centro (usa enfoque manual si es espalda/detalle)")
             else:
-                st.caption("Detección facial desactivada → centro")
+                st.caption("⚠️ Sin rostro → centro")
 
     # --- Preview ---
     st.markdown("### 👁️ 3. Vista previa")
@@ -842,14 +941,10 @@ else:
         st.markdown("**Original + zona de recorte**")
         annotated = draw_annotations(ref_img, couple_preview, (top, left, bottom, right), (cx, cy))
         st.image(downscale(annotated), use_container_width=True)
-        st.caption("🟡 Recorte · 🟢 Rostros · 🟠 Grupo · 🔴 Enfoque")
     with col_r:
         st.markdown("**Resultado tras rotar y recortar**")
         cropped = preview_rotated_crop(ref_img, rotation_ccw, top, left, bottom, right)
         st.image(downscale(cropped), use_container_width=True)
-        crop_w_px = int((right - left) * w)
-        crop_h_px = int((bottom - top) * h)
-        st.caption(f"Recorte: {crop_w_px} × {crop_h_px} px sobre {w} × {h} px")
 
     # --- Diagnóstico ---
     with st.expander("🔬 Diagnóstico de la referencia"):
@@ -857,6 +952,7 @@ else:
         auto_mult = (auto_multiplier_for_face(rep_h, h)
                      if (rep_h and target_ratio is not None) else None)
         st.json({
+            "fuente_analisis": ref_source,
             "rostros_detectados": couple_preview["count"],
             "manual_sintetico": couple_preview.get("synthetic", False),
             "altura_rostro_px": round(rep_h, 1),
@@ -865,8 +961,6 @@ else:
             "multiplicador_auto": round(auto_mult, 2) if auto_mult else None,
             "angulo_auto": round(auto_horizon, 2),
             "confianza_horizonte": round(auto_conf, 2),
-            "ratio_objetivo": (round(target_ratio, 3)
-                               if target_ratio is not None else "Sin recorte facial"),
         })
 
     # --- Procesar lote ---
@@ -883,7 +977,7 @@ else:
             for idx, ufile in enumerate(uploaded):
                 status.text(f"Procesando ({idx + 1}/{len(uploaded)}): {ufile.name}")
                 try:
-                    img = load_raw_from_bytes(ufile.getvalue())
+                    img, source = load_raw_from_bytes_detailed(ufile.getvalue())
                     ih, iw = img.shape[:2]
 
                     if use_manual_focus:
@@ -920,6 +1014,7 @@ else:
 
                     report_rows.append({
                         "archivo": ufile.name,
+                        "fuente": source,
                         "angulo": f"{photo_angle:+.2f}",
                         "rotado": "Sí" if abs(photo_angle) >= 0.3 else "No",
                         "rostros": couple["count"],
@@ -951,9 +1046,3 @@ else:
             mime="application/zip",
             use_container_width=True
         )
-        st.caption("""
-        **Instrucciones:**
-        1. Descompone el ZIP y coloca cada `.ARW.xmp` junto a su RAW original.
-        2. Abre Darktable e importa la carpeta.
-        3. ⚠️ **Verifica si el recorte/rotación se aplica**. Si no, hay que cambiar el XMP al historial nativo de Darktable.
-        """)
